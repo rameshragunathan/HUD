@@ -1,0 +1,202 @@
+#include <Arduino.h>
+#include <Arduino_GFX_Library.h>
+#include <WiFi.h>
+#include <HTTPClient.h>
+#include <ArduinoJson.h>
+
+// -------------------- Display pins --------------------
+#define EXAMPLE_PIN_NUM_LCD_SCLK 39
+#define EXAMPLE_PIN_NUM_LCD_MOSI 38
+#define EXAMPLE_PIN_NUM_LCD_MISO 40
+#define EXAMPLE_PIN_NUM_LCD_DC   42
+#define EXAMPLE_PIN_NUM_LCD_RST  -1
+#define EXAMPLE_PIN_NUM_LCD_CS   45
+#define EXAMPLE_PIN_NUM_LCD_BL    1
+
+#define EXAMPLE_LCD_ROTATION 3
+#define SCREEN_W 240
+#define SCREEN_H 320
+
+// Layout boxes
+#define RPM_Y        10
+#define RPM_BOX_H    80
+#define BOTTOM_Y     150
+#define BOTTOM_BOX_H 80
+#define SPEED_X      0
+#define SPEED_W      (SCREEN_W/2)
+#define GEAR_X       160
+#define GEAR_W       160
+
+// WiFi credentials
+const char* WIFI_SSID = "Logger.S";
+const char* WIFI_PASS = "logger.s";
+
+// Colors
+#define BLACK   0x0000
+#define WHITE   0xFFFF
+#define GREEN   0x07E0
+#define ORANGE  0xFD20
+
+// Create SPI bus + display
+Arduino_DataBus *bus = new Arduino_ESP32SPI(
+    EXAMPLE_PIN_NUM_LCD_DC, EXAMPLE_PIN_NUM_LCD_CS,
+    EXAMPLE_PIN_NUM_LCD_SCLK, EXAMPLE_PIN_NUM_LCD_MOSI, EXAMPLE_PIN_NUM_LCD_MISO
+);
+
+Arduino_GFX *gfx = new Arduino_ST7789(
+    bus,
+    EXAMPLE_PIN_NUM_LCD_RST,
+    EXAMPLE_LCD_ROTATION,
+    true,
+    240, 320,
+    0, 0, 0, 0
+);
+
+// WiFi tracking
+bool wifiConnected = false;
+bool wifiConnectedPrev = false;
+unsigned long lastWifiCheck = 0;
+const unsigned long WIFI_CHECK_INTERVAL = 500;
+
+// Data refresh
+unsigned long lastFetch = 0;
+const unsigned long FETCH_INTERVAL = 1000; // ms
+
+// ECU data values
+float rpmValue = 0;
+float speedValue = 0;
+float gearValue = 0;
+
+// Draw RPM label
+void drawRPMLabel(uint16_t color) {
+  int clearX = (SCREEN_W / 2) - 40;
+  int clearW = 80;
+  int clearH = 24;
+  gfx->fillRect(clearX, RPM_Y, clearW, clearH, BLACK);
+  gfx->setTextColor(color);
+  gfx->setTextSize(2);
+  gfx->setFont();
+  gfx->setCursor((SCREEN_W / 2) - 5, RPM_Y);
+  gfx->println("RPM");
+}
+
+
+// Fetch ECU parameters via JSON
+void fetchECUParameters() {
+    if (WiFi.status() != WL_CONNECTED) return;
+
+    HTTPClient http;
+    http.begin("http://192.168.4.1/parameters?json");  // <-- JSON endpoint
+    int httpCode = http.GET();
+
+    if (httpCode != HTTP_CODE_OK) {
+        http.end();
+        Serial.printf("HTTP GET failed, code: %d\n", httpCode);
+        return;
+    }
+
+    String payload = http.getString();
+    http.end();
+
+    if (payload.isEmpty()) return;
+
+    // --- Parse JSON ---
+    StaticJsonDocument<4096> doc;  // adjust size if needed
+    DeserializationError error = deserializeJson(doc, payload);
+
+    if (error) {
+        Serial.print(F("JSON deserialize failed: "));
+        Serial.println(error.f_str());
+        return;
+    }
+
+    if (!doc.containsKey("ecuparam")) return;
+
+    JsonArray ecuparamArr = doc["ecuparam"].as<JsonArray>();
+
+    Serial.println("------ NEW SAMPLE ------");
+
+    // --- Loop through each item in ecuparam array ---
+    for (JsonObject item : ecuparamArr) {
+        String h = item["h"] | "";
+        float v = item["v"] | 0.0;
+
+        Serial.printf("%s: %.3f\n", h.c_str(), v);
+
+        // --- Map values to display variables ---
+        if (h == "Engine Speed") rpmValue = v;
+        else if (h == "Speed") speedValue = v;
+        else if (h == "PVS") gearValue = v;
+    }
+}
+
+
+
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  gfx->begin();
+  gfx->fillScreen(BLACK);
+
+  pinMode(EXAMPLE_PIN_NUM_LCD_BL, OUTPUT);
+  digitalWrite(EXAMPLE_PIN_NUM_LCD_BL, HIGH);
+
+  drawRPMLabel(WHITE);
+  gfx->setTextColor(WHITE);
+  gfx->setTextSize(2);
+  gfx->setFont();
+  gfx->setCursor(SPEED_X + (SPEED_W/2) - 25, BOTTOM_Y - 25);
+  gfx->println("SPEED");
+  gfx->setCursor(GEAR_X + (GEAR_W/2) - 55, BOTTOM_Y - 25);
+  gfx->println("GEAR");
+
+  WiFi.mode(WIFI_STA);
+  WiFi.begin(WIFI_SSID, WIFI_PASS);
+  Serial.printf("Connecting to %s ...\n", WIFI_SSID);
+}
+
+void loop() {
+  unsigned long now = millis();
+
+  // --- WiFi monitor ---
+  if (now - lastWifiCheck >= WIFI_CHECK_INTERVAL) {
+    lastWifiCheck = now;
+    wifiConnected = (WiFi.status() == WL_CONNECTED);
+    if (wifiConnected != wifiConnectedPrev) {
+      wifiConnectedPrev = wifiConnected;
+      if (wifiConnected) {
+        Serial.printf("WiFi connected: %s\n", WiFi.localIP().toString().c_str());
+        drawRPMLabel(ORANGE);
+      } else {
+        Serial.println("WiFi disconnected.");
+        drawRPMLabel(WHITE);
+      }
+    }
+  }
+
+  // --- Fetch new ECU data every 30 ms ---
+  if (wifiConnected && now - lastFetch >= FETCH_INTERVAL) {
+    lastFetch = now;
+    fetchECUParameters();
+
+    // Update display
+    gfx->fillRect(0, RPM_Y + 25, SCREEN_W, RPM_BOX_H - 30, BLACK);
+    gfx->fillRect(SPEED_X + 5, BOTTOM_Y + 5, SPEED_W - 10, BOTTOM_BOX_H - 10, BLACK);
+    gfx->fillRect(GEAR_X + 5, BOTTOM_Y + 5, GEAR_W - 10, BOTTOM_BOX_H - 10, BLACK);
+
+    gfx->setTextColor(GREEN);
+    gfx->setFont();
+    gfx->setTextSize(4);
+    gfx->setCursor((SCREEN_W/2) - 35, RPM_Y + 30);
+    gfx->printf("%4.0f", rpmValue);
+
+    gfx->setTextSize(3);
+    gfx->setCursor(SPEED_X + (SPEED_W/2) - 15, BOTTOM_Y + 20);
+    gfx->printf("%3.0f", speedValue);
+
+    gfx->setTextSize(3);
+    gfx->setCursor(GEAR_X + (GEAR_W/2) - 40, BOTTOM_Y + 20);
+    gfx->printf("%.0f", gearValue);
+  }
+}
